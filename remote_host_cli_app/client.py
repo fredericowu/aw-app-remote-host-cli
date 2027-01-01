@@ -33,6 +33,7 @@ per-agent wiring.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 
 import httpx
@@ -100,7 +101,28 @@ class NotConfigured(RuntimeError):
 
 class RemoteHostError(RuntimeError):
     """Raised for any non-2xx response from aw-backend, with the parsed
-    error message (falls back to the raw HTTP status) as the message."""
+    error message (falls back to the raw HTTP status) as the message.
+
+    ``status_code`` and ``body`` carry the raw response so a caller can see
+    flags the message alone drops (``refused``, ``needs_acknowledgement``,
+    ``indeterminate``, ``reverted`` on the exit-gate/offer routes)."""
+
+    def __init__(self, message: str, status_code: int | None = None, body: dict | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.body = body
+
+
+def _error_message(data: dict, status_code: int) -> str:
+    """error -> detail -> refusal -> warning -> ``HTTP n``. ``refusal`` and
+    ``warning`` are the exit-offer route's ``{refused, refusal}`` and
+    ``{needs_acknowledgement, warning}`` shapes."""
+    if isinstance(data, dict):
+        for key in ("error", "detail", "refusal", "warning"):
+            val = data.get(key)
+            if val:
+                return val if isinstance(val, str) else json.dumps(val)
+    return f"HTTP {status_code}"
 
 
 class RemoteHostClient:
@@ -141,14 +163,31 @@ class RemoteHostClient:
 
     def _request(self, method: str, path: str, *, json_body: dict | None = None,
                  params: dict | None = None, timeout: float | None = None,
-                 host_id: str | None = None) -> dict:
+                 host_id: str | None = None, workspace_level: bool = False,
+                 unknown_on_timeout: bool = False) -> dict:
+        """``workspace_level`` targets ``/api/workspaces/{slug}`` itself (the
+        mesh/egress routes) instead of the ``/remote-host`` or
+        ``/remote-hosts/{id}`` subtree. ``unknown_on_timeout`` is for verbs
+        that change state: a client-side timeout there does NOT mean the
+        change was not applied."""
         self._require_configured()
-        url = f"{self._base(host_id)}{path}"
+        if workspace_level:
+            url = f"{self.backend_url}/api/workspaces/{self.workspace}{path}"
+        else:
+            url = f"{self._base(host_id)}{path}"
         try:
             resp = httpx.request(
                 method, url, json=json_body, params=params, headers=self._headers(),
                 timeout=timeout if timeout is not None else self.timeout,
             )
+        except httpx.TimeoutException as e:
+            if unknown_on_timeout:
+                raise RemoteHostError(
+                    f"timed out waiting for the backend ({e or type(e).__name__}); the OUTCOME IS UNKNOWN "
+                    "- the change may or may not have been applied. Re-read remote_host_mesh_status "
+                    "and remote_host_public_ip before retrying."
+                ) from e
+            raise RemoteHostError(str(e)) from e
         except httpx.HTTPError as e:
             raise RemoteHostError(str(e)) from e
         try:
@@ -156,7 +195,9 @@ class RemoteHostClient:
         except ValueError:
             data = {}
         if resp.status_code >= 400:
-            raise RemoteHostError(data.get("error") or data.get("detail") or f"HTTP {resp.status_code}")
+            raise RemoteHostError(_error_message(data, resp.status_code),
+                                  status_code=resp.status_code,
+                                  body=data if isinstance(data, dict) else None)
         return data
 
     # ---- verbs (mirror host_link.py's route shapes exactly) -------------
@@ -237,6 +278,55 @@ class RemoteHostClient:
         that just came back online, or just got the privilege it was missing,
         without waiting for its next /link reconnect."""
         return self._request("POST", "/firewall/apply", json_body={}, host_id=host_id)
+
+    # ---- egress / VPN (mesh-status, public-ip, exit gate, exit offer) -------
+    #
+    # 200 bodies are passed through untouched: ``applied: false`` /
+    # ``approval_error`` (exit-offer) and ``ip: null`` + ``error`` (public-ip)
+    # are successful HTTP responses that still carry a failure.
+
+    def mesh_status(self) -> dict:
+        """``GET /api/workspaces/{slug}/mesh-status`` — ``{control_plane_url,
+        nodes: {host_id: node}}``. Asks every connected host live (up to 30s)."""
+        return self._request("GET", "/mesh-status", workspace_level=True, timeout=40.0)
+
+    def public_ip(self, host_id: str | None = None) -> dict:
+        """``GET .../public-ip`` (this workspace's host) or
+        ``GET .../remote-hosts/{id}/public-ip``."""
+        if host_id:
+            return self._request("GET", "/public-ip", host_id=host_id, timeout=45.0)
+        return self._request("GET", "/public-ip", workspace_level=True, timeout=45.0)
+
+    def exit_gate_select(self, host_id: str, node: str, plan: bool = False,
+                         expect_egress: str | None = None) -> dict:
+        """``POST .../remote-hosts/{id}/exit-gate``. ``exclude``/``deadman_s``/
+        ``confirm_s`` are deliberately not exposed."""
+        body: dict = {"node": node}
+        if plan:
+            body["plan"] = True
+        if expect_egress:
+            body["expect_egress"] = expect_egress
+        return self._request("POST", "/exit-gate", json_body=body, host_id=host_id,
+                             timeout=135.0, unknown_on_timeout=True)
+
+    def exit_gate_clear(self, host_id: str) -> dict:
+        """``DELETE .../remote-hosts/{id}/exit-gate``."""
+        return self._request("DELETE", "/exit-gate", host_id=host_id,
+                             timeout=60.0, unknown_on_timeout=True)
+
+    def exit_offer(self, host_id: str, acknowledge_warning: bool = False) -> dict:
+        """``POST .../remote-hosts/{id}/exit-offer`` — advertise the host as
+        an exit gate and approve the route on the control plane."""
+        body: dict = {}
+        if acknowledge_warning:
+            body["acknowledge_warning"] = True
+        return self._request("POST", "/exit-offer", json_body=body, host_id=host_id,
+                             timeout=150.0, unknown_on_timeout=True)
+
+    def exit_offer_withdraw(self, host_id: str) -> dict:
+        """``DELETE .../remote-hosts/{id}/exit-offer``."""
+        return self._request("DELETE", "/exit-offer", host_id=host_id,
+                             timeout=100.0, unknown_on_timeout=True)
 
     # ---- file transfer (aw-backend's fs_* routes -> the host's fs_* verbs) --
     #

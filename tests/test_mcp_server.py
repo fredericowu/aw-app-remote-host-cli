@@ -217,3 +217,54 @@ class FirewallToolsDelegateToDispatchTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _call_tool(name, arguments):
+    return server.handle_request({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": name, "arguments": arguments},
+    })
+
+
+class EgressToolsTest(unittest.TestCase):
+    @patch("mcp_server.server.dispatch")
+    def test_arguments_are_forwarded(self, mock_dispatch):
+        mock_dispatch.return_value = {"ok": True}
+        _call_tool("remote_host_exit_gate_select",
+                   {"host_id": "h", "node": "gw", "plan": True, "expect_egress": "1.2.3.4"})
+        _assert_dispatched(self, mock_dispatch, "exit-gate-select", host_id="h", node="gw",
+                           plan=True, expect_egress="1.2.3.4")
+        mock_dispatch.reset_mock()
+        _call_tool("remote_host_exit_offer", {"host_id": "h", "acknowledge_warning": True})
+        _assert_dispatched(self, mock_dispatch, "exit-offer", host_id="h", acknowledge_warning=True)
+        for tool, cmd in (("remote_host_mesh_status", "mesh-status"), ("remote_host_public_ip", "public-ip"),
+                          ("remote_host_exit_gate_clear", "exit-gate-clear"),
+                          ("remote_host_exit_offer_withdraw", "exit-offer-withdraw")):
+            mock_dispatch.reset_mock()
+            _call_tool(tool, {"host_id": "h"})
+            _assert_dispatched(self, mock_dispatch, cmd, host_id="h")
+
+    @patch("mcp_server.server.dispatch")
+    def test_needs_acknowledgement_text_includes_warning_and_body(self, mock_dispatch):
+        body = {"needs_acknowledgement": True, "warning": "Mac mini is a daily driver"}
+        mock_dispatch.side_effect = RemoteHostError("Mac mini is a daily driver", status_code=409, body=body)
+        resp = _call_tool("remote_host_exit_offer", {"host_id": "mac"})
+        self.assertTrue(resp["result"]["isError"])
+        text = resp["result"]["content"][0]["text"]
+        self.assertIn("Mac mini is a daily driver", text)
+        self.assertIn('"needs_acknowledgement": true', text)
+
+    @patch("mcp_server.server.dispatch")
+    def test_plain_error_body_is_not_duplicated(self, mock_dispatch):
+        mock_dispatch.side_effect = RemoteHostError("nope", status_code=400, body={"error": "nope"})
+        text = _call_tool("remote_host_exit_gate_clear", {"host_id": "h"})["result"]["content"][0]["text"]
+        self.assertEqual(text, "Error: nope")
+
+    @patch("mcp_server.server.dispatch")
+    def test_unknown_and_ambiguous_host_return_errors_not_crash(self, mock_dispatch):
+        from remote_host_cli_app.hosts import AmbiguousHost, HostNotFound
+        for exc in (HostNotFound("no host named 'zzz'"), AmbiguousHost("'x' matches 2 hosts")):
+            mock_dispatch.side_effect = exc
+            resp = _call_tool("remote_host_public_ip", {"host_id": "zzz"})
+            self.assertTrue(resp["result"]["isError"])
+            self.assertIn(str(exc), resp["result"]["content"][0]["text"])

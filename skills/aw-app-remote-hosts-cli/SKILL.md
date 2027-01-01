@@ -142,6 +142,40 @@ indistinguishable from this CLI's own error `1` (same trade-off `ssh`
 makes). Exit **124** means the wait timed out — the command may still be
 running; the message names the `job_id` to resume with `wait`.
 
+## Egress and VPN (exit gate)
+
+MCP tools only (no CLI subcommands): `remote_host_mesh_status`,
+`remote_host_public_ip`, `remote_host_exit_gate_select` / `_clear`,
+`remote_host_exit_offer` / `_offer_withdraw`. `host_id` takes an id,
+workspace slug or hostname, and the mutating tools have no default host.
+
+- **Offering is not using.** `exit_offer` makes a host *available* as a gate;
+  `exit_gate_select` is what routes another host through it. Check
+  `mesh.offers_exit` (control-plane view, never the node's self-report) before
+  selecting, and read `eligibility.exit_refusal` / `reason` for why a host is
+  not a gate. Hosts that are eligible but not offering get no sentence; don't
+  invent one.
+- **Confirm with `remote_host_public_ip`, not the host.** After select/clear,
+  compare the IP with what you expect (`expect_egress` checks it for you).
+  `ip: null` with an `error` is a 200, not a success.
+- **The workspace container cannot be routed** (no tun, no root, not on the
+  mesh). To make a command egress through a gate, run it with
+  `remote_host_exec_run` on a host that is routed. Selecting a gate on the
+  host that runs this workspace moves that host's containers' egress too,
+  including the workspace's: don't.
+- **Dry-run first:** `exit_gate_select` with `plan: true` changes nothing.
+  macOS hosts are refused for select even when mesh status says
+  `can_select_exit`.
+- **Errors carry the backend body.** `needs_acknowledgement` + `warning`
+  (e.g. offering the Mac mini): read it, then re-call with
+  `acknowledge_warning: true` only if it's acceptable. A 200 with
+  `applied: false` / `approval_error` means the change did NOT fully apply.
+- **A timeout means unknown outcome** on select/clear/offer/withdraw: re-read
+  `remote_host_mesh_status` and `remote_host_public_ip` before retrying.
+- Never use `--tunnel-dns` or any DNS switching; it breaks workspace-wide
+  container DNS. `external-route` is not exposed. Calls are serialised: a
+  select or offer can take up to ~150s and delays other `remote_host_*` calls.
+
 ## Interactive shell (`shell`) — humans only
 
 `aw-workspace-cli remote-hosts shell [<host>] [--target host|workspace]`

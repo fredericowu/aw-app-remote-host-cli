@@ -72,3 +72,16 @@ they exist instead of `cat`/`base64` over `remote_host_exec_run`:
 - `remote_host_stat` — exists / size / mode / mtime (+ optional sha256).
 - `remote_host_mkdir` — create a directory and its parents.
 - `remote_host_delete` — delete a file, or a directory with `recursive`.
+
+Egress / VPN (exit gate) — see the skill's "Egress and VPN" section:
+
+- `remote_host_mesh_status` — mesh state of every host: eligibility, `offers_exit`, reason when unreported.
+- `remote_host_public_ip` — egress IP of this workspace's host or a named host.
+- `remote_host_exit_gate_select` — route a host through an exit-gate node (`plan: true` previews).
+- `remote_host_exit_gate_clear` — stop routing a host through a gate.
+- `remote_host_exit_offer` — advertise + approve a host as a gate (`acknowledge_warning` for hosts with a warning).
+- `remote_host_exit_offer_withdraw` — withdraw the offer.
+
+Backend refusals come back as error text plus the backend's JSON body
+(`refused`, `needs_acknowledgement`, ...). A timeout on a mutating tool means
+the outcome is unknown: re-read mesh status and public IP.

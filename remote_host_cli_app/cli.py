@@ -38,13 +38,18 @@ from .hosts import AmbiguousHost, HostNotFound, resolve_host_ref
 COMMANDS = ("status", "exec", "exec-wait", "exec-status", "wait", "kill", "ps", "hosts",
             "push", "pull", "ls", "stat", "mkdir", "rm", "read", "write",
             "firewall-list", "firewall-add", "firewall-remove", "firewall-lockdown",
-            "firewall-status")
+            "firewall-status",
+            "mesh-status", "public-ip", "exit-gate-select", "exit-gate-clear",
+            "exit-offer", "exit-offer-withdraw")
 
 # `read`/`write` are dispatch-only — deliberately NOT argparse subcommands.
 # They carry file CONTENT through the result dict, which is what an MCP tool
 # wants (an agent has a string, not a file) and exactly what a shell does not:
 # from a terminal the equivalent is `pull`/`push`, which stream to disk
 # instead of routing a whole file through a JSON envelope.
+
+# The egress/VPN commands (mesh-status ... exit-offer-withdraw) are dispatch-only
+# for the same reason: they exist as MCP tools, not as argparse subcommands.
 
 # `shell` is deliberately NOT in COMMANDS/dispatch(): dispatch's contract is
 # "one operation -> one result dict", which the MCP server relies on. An
@@ -67,7 +72,9 @@ def dispatch(cmd: str, *, client: RemoteHostClient | None = None, command: str |
              protocol: str | None = None, source_cidr: str | None = None,
              action: str | None = None, priority: int | None = None,
              comment: str | None = None, rule_id: str | None = None,
-             lockdown: bool | None = None) -> dict:
+             lockdown: bool | None = None, node: str | None = None,
+             plan: bool = False, expect_egress: str | None = None,
+             acknowledge_warning: bool = False) -> dict:
     """Run one remote-host operation and return its raw result dict.
 
     ``host_id`` (optional) targets a SPECIFIC host anywhere in the caller's
@@ -202,7 +209,52 @@ def dispatch(cmd: str, *, client: RemoteHostClient | None = None, command: str |
         return client.firewall_set_lockdown(lockdown, host_id=host_id)
     if cmd == "firewall-status":
         return client.firewall_apply(host_id=host_id)
+    if cmd == "mesh-status":
+        return _mesh_status(client)
+    if cmd == "public-ip":
+        return client.public_ip(host_id=host_id)
+    if cmd == "exit-gate-select":
+        if not host_id:
+            raise ValueError("exit-gate-select requires 'host_id'")
+        if not node:
+            raise ValueError("exit-gate-select requires 'node'")
+        return client.exit_gate_select(host_id, node, plan=plan, expect_egress=expect_egress)
+    if cmd == "exit-gate-clear":
+        if not host_id:
+            raise ValueError("exit-gate-clear requires 'host_id'")
+        return client.exit_gate_clear(host_id)
+    if cmd == "exit-offer":
+        if not host_id:
+            raise ValueError("exit-offer requires 'host_id'")
+        return client.exit_offer(host_id, acknowledge_warning=acknowledge_warning)
+    if cmd == "exit-offer-withdraw":
+        if not host_id:
+            raise ValueError("exit-offer-withdraw requires 'host_id'")
+        return client.exit_offer_withdraw(host_id)
     raise ValueError(f"unknown command: {cmd!r} (expected one of {COMMANDS})")
+
+
+def _mesh_status(client: RemoteHostClient) -> dict:
+    """Join ``GET mesh-status`` (nodes keyed by host id) with the account host
+    list so each entry is readable by hostname. The backend's node entry is
+    passed through unchanged except ``external_tunnels`` (out of scope, and it
+    carries WireGuard peer public keys); nothing is derived here."""
+    mesh = client.mesh_status()
+    listing = client.list_account_hosts()
+    nodes = mesh.get("nodes") or {}
+    hosts = []
+    for h in listing.get("hosts") or []:
+        node = nodes.get(h.get("id"))
+        if isinstance(node, dict):
+            node = {k: v for k, v in node.items() if k != "external_tunnels"}
+        hosts.append({
+            "id": h.get("id"), "hostname": h.get("hostname"),
+            "workspace_slug": h.get("workspace_slug"),
+            "friendly_name": h.get("friendly_name"), "os": h.get("os"),
+            "cli_version": h.get("cli_version"), "connected": h.get("connected"),
+            "mesh": node,
+        })
+    return {"control_plane_url": mesh.get("control_plane_url"), "hosts": hosts}
 
 
 def _print(data: dict) -> None:

@@ -318,3 +318,112 @@ class FirewallRequestShapeTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _resp(status, body):
+    return MagicMock(status_code=status, json=lambda: body)
+
+
+class EgressRequestShapeTest(unittest.TestCase):
+    BASE = "http://127.0.0.1:9025/api/workspaces/acme"
+
+    def _call(self, mock_request, fn, *a, **kw):
+        mock_request.return_value = _resp(200, {"ok": True})
+        fn(*a, **kw)
+        args, kwargs = mock_request.call_args
+        return args[0], args[1], kwargs
+
+    @patch("remote_host_cli_app.client.httpx.request")
+    def test_mesh_status(self, m):
+        method, url, kw = self._call(m, _configured_client().mesh_status)
+        self.assertEqual((method, url, kw["timeout"]), ("GET", f"{self.BASE}/mesh-status", 40.0))
+        self.assertEqual(kw["headers"], {"Authorization": "Bearer awlk_test_secret"})
+
+    @patch("remote_host_cli_app.client.httpx.request")
+    def test_public_ip_workspace_and_host(self, m):
+        method, url, kw = self._call(m, _configured_client().public_ip)
+        self.assertEqual((method, url, kw["timeout"]), ("GET", f"{self.BASE}/public-ip", 45.0))
+        method, url, kw = self._call(m, _configured_client().public_ip, "h1")
+        self.assertEqual((method, url), ("GET", f"{self.BASE}/remote-hosts/h1/public-ip"))
+
+    @patch("remote_host_cli_app.client.httpx.request")
+    def test_exit_gate_select_body_and_timeout(self, m):
+        method, url, kw = self._call(m, _configured_client().exit_gate_select, "h1", "gate",
+                                     plan=True, expect_egress="1.2.3.4")
+        self.assertEqual((method, url, kw["timeout"]), ("POST", f"{self.BASE}/remote-hosts/h1/exit-gate", 135.0))
+        self.assertEqual(kw["json"], {"node": "gate", "plan": True, "expect_egress": "1.2.3.4"})
+        _, _, kw = self._call(m, _configured_client().exit_gate_select, "h1", "gate")
+        self.assertEqual(kw["json"], {"node": "gate"})
+
+    @patch("remote_host_cli_app.client.httpx.request")
+    def test_exit_gate_clear(self, m):
+        method, url, kw = self._call(m, _configured_client().exit_gate_clear, "h1")
+        self.assertEqual((method, url, kw["timeout"]), ("DELETE", f"{self.BASE}/remote-hosts/h1/exit-gate", 60.0))
+
+    @patch("remote_host_cli_app.client.httpx.request")
+    def test_exit_offer_and_withdraw(self, m):
+        method, url, kw = self._call(m, _configured_client().exit_offer, "h1", acknowledge_warning=True)
+        self.assertEqual((method, url, kw["timeout"], kw["json"]),
+                         ("POST", f"{self.BASE}/remote-hosts/h1/exit-offer", 150.0, {"acknowledge_warning": True}))
+        _, _, kw = self._call(m, _configured_client().exit_offer, "h1")
+        self.assertEqual(kw["json"], {})
+        method, url, kw = self._call(m, _configured_client().exit_offer_withdraw, "h1")
+        self.assertEqual((method, url, kw["timeout"]), ("DELETE", f"{self.BASE}/remote-hosts/h1/exit-offer", 100.0))
+
+
+class EgressErrorShapeTest(unittest.TestCase):
+    CALLS = [
+        lambda c: c.exit_gate_select("h1", "g"), lambda c: c.exit_gate_clear("h1"),
+        lambda c: c.exit_offer("h1"), lambda c: c.exit_offer_withdraw("h1"),
+    ]
+
+    def _err(self, mock_request, status, body, fn=None):
+        mock_request.return_value = _resp(status, body)
+        with self.assertRaises(RemoteHostError) as ctx:
+            (fn or self.CALLS[2])(_configured_client())
+        return ctx.exception
+
+    @patch("remote_host_cli_app.client.httpx.request")
+    def test_refusal_message_and_body(self, m):
+        e = self._err(m, 409, {"refused": True, "refusal": "macOS cannot serve as an exit gate"})
+        self.assertEqual(str(e), "macOS cannot serve as an exit gate")
+        self.assertEqual(e.status_code, 409)
+        self.assertEqual(e.body["refused"], True)
+
+    @patch("remote_host_cli_app.client.httpx.request")
+    def test_needs_acknowledgement_uses_warning(self, m):
+        e = self._err(m, 409, {"needs_acknowledgement": True, "warning": "moves all traffic"})
+        self.assertEqual(str(e), "moves all traffic")
+        self.assertTrue(e.body["needs_acknowledgement"])
+
+    @patch("remote_host_cli_app.client.httpx.request")
+    def test_error_wins_then_detail_then_http(self, m):
+        self.assertEqual(str(self._err(m, 400, {"error": "node is required", "refusal": "x"})), "node is required")
+        self.assertEqual(str(self._err(m, 404, {"detail": "no such host"})), "no such host")
+        self.assertEqual(str(self._err(m, 502, {})), "HTTP 502")
+
+    @patch("remote_host_cli_app.client.httpx.request")
+    def test_every_mutating_verb_reports_unknown_outcome_on_timeout(self, m):
+        import httpx
+        m.side_effect = httpx.ReadTimeout("slow")
+        for fn in self.CALLS:
+            with self.assertRaises(RemoteHostError) as ctx:
+                fn(_configured_client())
+            self.assertIn("OUTCOME IS UNKNOWN", str(ctx.exception))
+            self.assertIn("remote_host_public_ip", str(ctx.exception))
+
+    @patch("remote_host_cli_app.client.httpx.request")
+    def test_read_timeout_is_not_labelled_unknown_outcome(self, m):
+        import httpx
+        m.side_effect = httpx.ReadTimeout("slow")
+        with self.assertRaises(RemoteHostError) as ctx:
+            _configured_client().mesh_status()
+        self.assertNotIn("UNKNOWN", str(ctx.exception))
+
+    @patch("remote_host_cli_app.client.httpx.request")
+    def test_200_bodies_pass_through_untouched(self, m):
+        body = {"applied": False, "approval_error": "headscale down"}
+        m.return_value = _resp(200, body)
+        self.assertEqual(_configured_client().exit_offer("h1"), body)
+        m.return_value = _resp(200, {"ip": None, "error": "lookup failed"})
+        self.assertEqual(_configured_client().public_ip(), {"ip": None, "error": "lookup failed"})

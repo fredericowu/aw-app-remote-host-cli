@@ -445,3 +445,55 @@ class FirewallOtherVerbsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EgressDispatchTest(unittest.TestCase):
+    def _client(self):
+        return MagicMock()
+
+    @patch("remote_host_cli_app.cli.resolve_host_ref", side_effect=lambda c, ref: f"id-{ref}")
+    def test_routing_and_host_resolution(self, _resolve):
+        c = self._client()
+        cli.dispatch("public-ip", client=c)
+        c.public_ip.assert_called_once_with(host_id=None)
+        cli.dispatch("public-ip", client=c, host_id="mac")
+        c.public_ip.assert_called_with(host_id="id-mac")
+        cli.dispatch("exit-gate-select", client=c, host_id="mac", node="gw", plan=True, expect_egress="1.1.1.1")
+        c.exit_gate_select.assert_called_once_with("id-mac", "gw", plan=True, expect_egress="1.1.1.1")
+        cli.dispatch("exit-gate-clear", client=c, host_id="mac")
+        c.exit_gate_clear.assert_called_once_with("id-mac")
+        cli.dispatch("exit-offer", client=c, host_id="mac", acknowledge_warning=True)
+        c.exit_offer.assert_called_once_with("id-mac", acknowledge_warning=True)
+        cli.dispatch("exit-offer-withdraw", client=c, host_id="mac")
+        c.exit_offer_withdraw.assert_called_once_with("id-mac")
+
+    def test_mutating_commands_require_host_and_node(self):
+        c = self._client()
+        for cmd in ("exit-gate-select", "exit-gate-clear", "exit-offer", "exit-offer-withdraw"):
+            with self.assertRaises(ValueError):
+                cli.dispatch(cmd, client=c)
+        with patch("remote_host_cli_app.cli.resolve_host_ref", return_value="h1"):
+            with self.assertRaises(ValueError):
+                cli.dispatch("exit-gate-select", client=c, host_id="h1")
+        c.exit_gate_select.assert_not_called()
+
+    def test_mesh_status_joins_hosts_and_drops_external_tunnels(self):
+        c = self._client()
+        c.mesh_status.return_value = {"control_plane_url": "https://cp", "nodes": {
+            "h1": {"reported": True, "up": True, "offers_exit": True, "external_tunnels": [{"key": "secret"}]},
+            "h2": {"reported": False, "reason": "not connected"},
+        }}
+        c.list_account_hosts.return_value = {"hosts": [
+            {"id": "h1", "hostname": "aw-baremetal", "workspace_slug": "aw", "os": "linux", "connected": True,
+             "friendly_name": "BM", "cli_version": "0.1"},
+            {"id": "h2", "hostname": "mac", "workspace_slug": "aw", "os": "darwin", "connected": False},
+            {"id": "h3", "hostname": "nomesh", "connected": True},
+        ]}
+        out = cli.dispatch("mesh-status", client=c)
+        self.assertEqual(out["control_plane_url"], "https://cp")
+        self.assertEqual([h["id"] for h in out["hosts"]], ["h1", "h2", "h3"])
+        self.assertEqual(out["hosts"][0]["mesh"], {"reported": True, "up": True, "offers_exit": True})
+        self.assertEqual(out["hosts"][0]["friendly_name"], "BM")
+        self.assertEqual(out["hosts"][1]["mesh"], {"reported": False, "reason": "not connected"})
+        self.assertIsNone(out["hosts"][2]["mesh"])
+        self.assertNotIn("external_tunnels", json.dumps(out))

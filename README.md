@@ -86,7 +86,10 @@ own account (see [`docs/backend-auth.md`](docs/backend-auth.md)).
   `remote_host_stat`, `remote_host_mkdir`, `remote_host_delete`, and the
   firewall tools `remote_host_firewall_list`, `remote_host_firewall_add_rule`,
   `remote_host_firewall_remove_rule`, `remote_host_firewall_set_lockdown`,
-  `remote_host_firewall_status`.
+  `remote_host_firewall_status`, and the egress/VPN tools
+  `remote_host_mesh_status`, `remote_host_public_ip`,
+  `remote_host_exit_gate_select`, `remote_host_exit_gate_clear`,
+  `remote_host_exit_offer`, `remote_host_exit_offer_withdraw`.
 
 ## How it's scoped to your account
 

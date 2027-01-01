@@ -40,6 +40,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from remote_host_cli_app.cli import dispatch  # noqa: E402
 from remote_host_cli_app.client import NotConfigured, RemoteHostError  # noqa: E402
+from remote_host_cli_app.hosts import AmbiguousHost, HostNotFound  # noqa: E402
 
 _TOOLS = [
     {
@@ -369,6 +370,95 @@ _TOOLS = [
             },
         },
     },
+    # ---- egress / VPN (exit gate) -----------------------------------------
+    # The workspace container itself is NOT on the mesh and cannot be routed:
+    # run commands through a routed host with remote_host_exec_run instead.
+    {
+        "name": "remote_host_mesh_status",
+        "description": (
+            "Mesh/VPN state of every host in this account: control_plane_url and, per host, "
+            "id/hostname/workspace_slug/os/connected plus `mesh` - the backend's own node entry "
+            "(reported, up, mesh_ip, exit_node, offers_exit, advertises_exit, eligibility incl. "
+            "exit_refusal/exit_warning, and `reason` for a host that is not reported). "
+            "offers_exit is the control plane's view, not the node's self-report. A host that is "
+            "offline/unreported has reported:false and a reason. Live read, up to ~30s."
+        ),
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "remote_host_public_ip",
+        "description": (
+            "Public (egress) IP as seen from this workspace's host, or from host_id. Returns HTTP 200 "
+            "with ip:null plus an `error` field when the lookup failed - check `ip`, not just the "
+            "call status. Use it to confirm an exit gate is really in force."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "host_id": {"type": "string", "description": "Optional - id, workspace slug or hostname. Omit for this workspace's own host."},
+            },
+        },
+    },
+    {
+        "name": "remote_host_exit_gate_select",
+        "description": (
+            "Route host_id's egress through the exit-gate mesh node `node` (a node_name from "
+            "remote_host_mesh_status with offers_exit true). Changes real routing: selecting on the "
+            "host that runs this workspace moves this workspace's egress too. macOS hosts are refused. "
+            "Pass plan:true first to preview without changing anything. A 200 with applied:false means "
+            "the gate was NOT applied. Offering a host as a gate is not the same as using one."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "host_id": {"type": "string", "description": "Host whose egress to route (id, workspace slug or hostname). Required."},
+                "node": {"type": "string", "description": "node_name of the exit gate, from remote_host_mesh_status. Required."},
+                "plan": {"type": "boolean", "description": "Dry run: report what would happen, change nothing."},
+                "expect_egress": {"type": "string", "description": "Optional public IP the host should egress from afterwards, to verify the gate."},
+            },
+            "required": ["host_id", "node"],
+        },
+    },
+    {
+        "name": "remote_host_exit_gate_clear",
+        "description": "Stop routing host_id's egress through an exit gate (back to its own connection). Verify with remote_host_public_ip.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "host_id": {"type": "string", "description": "Host (id, workspace slug or hostname). Required."},
+            },
+            "required": ["host_id"],
+        },
+    },
+    {
+        "name": "remote_host_exit_offer",
+        "description": (
+            "Advertise host_id as an exit gate and approve the route on the control plane. Refusals "
+            "(ineligible host) and needs_acknowledgement (the host carries a warning, e.g. the Mac mini) "
+            "come back as errors with the backend's sentence; re-call with acknowledge_warning:true only "
+            "after reading it. A 200 with applied:false / approval_error means it is advertised but NOT "
+            "approved."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "host_id": {"type": "string", "description": "Host to offer (id, workspace slug or hostname). Required."},
+                "acknowledge_warning": {"type": "boolean", "description": "Accept the host's exit warning."},
+            },
+            "required": ["host_id"],
+        },
+    },
+    {
+        "name": "remote_host_exit_offer_withdraw",
+        "description": "Withdraw host_id as an exit gate. Hosts still routed through it lose that gate; check remote_host_mesh_status afterwards.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "host_id": {"type": "string", "description": "Host (id, workspace slug or hostname). Required."},
+            },
+            "required": ["host_id"],
+        },
+    },
 ]
 
 
@@ -394,6 +484,12 @@ _TOOL_TO_CMD = {
     "remote_host_firewall_remove_rule": "firewall-remove",
     "remote_host_firewall_set_lockdown": "firewall-lockdown",
     "remote_host_firewall_status": "firewall-status",
+    "remote_host_mesh_status": "mesh-status",
+    "remote_host_public_ip": "public-ip",
+    "remote_host_exit_gate_select": "exit-gate-select",
+    "remote_host_exit_gate_clear": "exit-gate-clear",
+    "remote_host_exit_offer": "exit-offer",
+    "remote_host_exit_offer_withdraw": "exit-offer-withdraw",
 }
 
 
@@ -421,6 +517,10 @@ def _call(name: str, args: dict) -> dict:
             comment=args.get("comment"),
             rule_id=args.get("rule_id"),
             lockdown=args.get("lockdown"),
+            node=args.get("node"),
+            plan=bool(args.get("plan")),
+            expect_egress=args.get("expect_egress"),
+            acknowledge_warning=bool(args.get("acknowledge_warning")),
         )
         return {"ok": True, "data": data}
     except OSError as e:
@@ -431,6 +531,14 @@ def _call(name: str, args: dict) -> dict:
     except NotConfigured as e:
         return {"ok": False, "error": str(e)}
     except RemoteHostError as e:
+        r = {"ok": False, "error": str(e)}
+        # One path for every tool: when the backend body carries more than the
+        # message (refused, needs_acknowledgement, indeterminate, reverted...)
+        # hand the whole body to the agent, not just the sentence.
+        if isinstance(e.body, dict) and set(e.body) - {"error", "detail"}:
+            r["body"] = e.body
+        return r
+    except (HostNotFound, AmbiguousHost) as e:
         return {"ok": False, "error": str(e)}
     except ValueError as e:
         return {"ok": False, "error": str(e)}
@@ -465,7 +573,10 @@ def handle_request(request: dict) -> dict | None:
 
         if r["ok"]:
             return _ok(req_id, json.dumps(r["data"], indent=2, ensure_ascii=False))
-        return _err(req_id, f"Error: {r['error']}")
+        text = f"Error: {r['error']}"
+        if r.get("body") is not None:
+            text += "\n" + json.dumps(r["body"], indent=2, ensure_ascii=False)
+        return _err(req_id, text)
 
     return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Unknown method: {method}"}}
 

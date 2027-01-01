@@ -5,7 +5,7 @@ repos/aw-mcp-gateway/back/gateway/config.py:99-140).
 ``contributes.mcp.provides`` in aw-app.json registers **nothing**; it is the
 marketplace's "what you get" list — see
 repos/aw-app-google-maps/google_maps_app/mcp_config.py:1-11 for the same
-point made about that app. What actually wires the 21 ``remote_host_*``
+point made about that app. What actually wires the 27 ``remote_host_*``
 tools into the gateway is this file, written on every ``activate()``.
 
 Unlike google-maps (an in-process HTTP server with a per-instance hostname
